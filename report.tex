@@ -1,0 +1,538 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue]{hyperref}
+
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue},
+  commentstyle=\color{gray},
+  stringstyle=\color{teal},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  framesep=5pt,
+}
+
+\title{Deep Reinforcement Learning for Optimising Stock Trading Strategies:\\
+       The Deep Q-Network (DQN) Algorithm and its Application to the
+       Inverted Pendulum Problem}
+\author{FinSearch -- Mid-Term Report}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reinforcement learning (RL) provides a natural framework for sequential
+decision-making problems such as stock trading, where an agent must act
+repeatedly under uncertainty to maximise a cumulative objective --- the
+investment return. This report explains the theory behind the
+\emph{Deep Q-Network} (DQN) algorithm: the Markov decision process
+formalism, Q-learning, the Bellman optimality equation, and the two key
+innovations (experience replay and target networks) that make Q-learning
+stable with deep neural networks. We discuss DQN's advantages and
+limitations, and contrast it with the Deep Deterministic Policy Gradient
+(DDPG) algorithm used for continuous control. Finally, we solve the classic
+inverted pendulum swing-up problem (Gymnasium's \texttt{Pendulum-v1}) with
+DQN \emph{instead of} DDPG, by discretising the continuous torque into a
+finite action set, and explain the accompanying implementation in detail.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction: Why Reinforcement Learning for Trading?}
+% =====================================================================
+
+Classical trading strategies rely on hand-crafted rules (moving-average
+crossovers, momentum signals) or on supervised models that predict prices.
+Both approaches separate \emph{prediction} from \emph{decision}: even a
+perfect price forecast does not tell us how much to buy, when to exit, or
+how to trade off profit against risk and transaction costs.
+
+Reinforcement learning removes this separation. Trading is modelled as a
+\emph{sequential decision process}: at each time step the agent observes
+the market state (prices, technical indicators, current holdings, cash
+balance), takes an action (buy, sell, or hold), and receives a reward (the
+change in portfolio value). The agent's objective --- maximising the
+expected cumulative reward --- coincides exactly with the investor's
+objective of maximising the return on investment. Deep RL additionally
+lets the agent learn its own features from raw, high-dimensional market
+data using neural networks, instead of relying on manually engineered
+signals.
+
+The same machinery that learns to trade can learn to balance a pendulum:
+both are Markov decision processes solved by the same algorithms. Control
+benchmarks like the inverted pendulum are therefore the standard way to
+validate an RL implementation before pointing it at financial data, which
+is noisier, non-stationary, and far more expensive to get wrong.
+
+% =====================================================================
+\section{Reinforcement Learning Preliminaries}
+% =====================================================================
+
+\subsection{The Markov Decision Process}
+
+An RL problem is formalised as a \emph{Markov decision process} (MDP), a
+tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$ where
+\begin{itemize}
+  \item $\mathcal{S}$ is the set of states,
+  \item $\mathcal{A}$ is the set of actions,
+  \item $P(s' \mid s, a)$ is the transition probability of reaching state
+        $s'$ after taking action $a$ in state $s$,
+  \item $R(s, a)$ is the (expected) immediate reward, and
+  \item $\gamma \in [0, 1)$ is the discount factor weighting future
+        against immediate rewards.
+\end{itemize}
+The \emph{Markov property} states that the future depends only on the
+current state and action, not on the full history. At each step $t$ the
+agent observes $s_t$, selects $a_t$ according to its \emph{policy}
+$\pi(a \mid s)$, receives $r_{t+1}$, and transitions to $s_{t+1}$. The
+quantity being maximised is the \emph{return}, the discounted sum of
+future rewards:
+\begin{equation}
+  G_t \;=\; r_{t+1} + \gamma r_{t+2} + \gamma^2 r_{t+3} + \cdots
+        \;=\; \sum_{k=0}^{\infty} \gamma^k \, r_{t+k+1}.
+\end{equation}
+
+\subsection{Value Functions and the Bellman Equations}
+
+The \emph{action-value function} (Q-function) of a policy $\pi$ is the
+expected return obtained by taking action $a$ in state $s$ and following
+$\pi$ thereafter:
+\begin{equation}
+  Q^{\pi}(s, a) \;=\; \mathbb{E}_{\pi}\!\left[\, G_t \mid s_t = s,\, a_t = a \,\right].
+\end{equation}
+The \emph{optimal} Q-function, $Q^*(s,a) = \max_{\pi} Q^{\pi}(s,a)$, obeys
+the \textbf{Bellman optimality equation}:
+\begin{equation}
+  Q^*(s, a) \;=\; \mathbb{E}_{s'}\!\left[\, r + \gamma \max_{a'} Q^*(s', a')
+                 \;\middle|\; s, a \,\right].
+  \label{eq:bellman}
+\end{equation}
+Equation~\eqref{eq:bellman} is the foundation of value-based RL: if we
+knew $Q^*$, acting optimally would be trivial --- in every state, pick
+$a^* = \arg\max_a Q^*(s, a)$. The whole problem reduces to
+\emph{estimating} $Q^*$.
+
+\subsection{Q-Learning}
+
+\emph{Q-learning} (Watkins, 1989 \cite{watkins}) estimates $Q^*$ by
+turning the Bellman equation into an iterative update. After observing a
+transition $(s, a, r, s')$, the tabular update is
+\begin{equation}
+  Q(s, a) \;\leftarrow\; Q(s, a) + \alpha
+  \underbrace{\Big[\, r + \gamma \max_{a'} Q(s', a') - Q(s, a) \,\Big]}_{\text{temporal-difference (TD) error}},
+  \label{eq:qlearning}
+\end{equation}
+where $\alpha$ is a learning rate. Q-learning is \emph{off-policy}: the
+target uses the greedy action $\max_{a'} Q(s',a')$ regardless of which
+action the agent actually takes next, so the agent can learn the optimal
+policy while exploring with a different (e.g.\ $\varepsilon$-greedy)
+behaviour policy. Under mild conditions, tabular Q-learning provably
+converges to $Q^*$.
+
+\paragraph{Exploration vs.\ exploitation.} To discover good actions the
+agent must sometimes deviate from its current best guess. The standard
+mechanism is the \emph{$\varepsilon$-greedy} policy: with probability
+$\varepsilon$ pick a uniformly random action, otherwise the greedy one.
+In practice $\varepsilon$ is \emph{annealed} from $1$ (pure exploration)
+towards a small value (mostly exploitation) as learning progresses.
+
+% =====================================================================
+\section{The Deep Q-Network (DQN) Algorithm}
+% =====================================================================
+
+\subsection{From Tables to Neural Networks}
+
+Tabular Q-learning stores one number per state--action pair, which is
+impossible when the state space is continuous (the pendulum's angle and
+angular velocity, or a vector of stock prices). DQN
+(Mnih et al., 2015 \cite{mnih}) replaces the table with a neural
+network $Q(s, a; \theta)$, parameterised by weights $\theta$, that maps a
+state to a vector of Q-values --- one output per discrete action. Learning
+becomes a regression problem: make $Q(s, a; \theta)$ match the Bellman
+target $r + \gamma \max_{a'} Q(s', a')$.
+
+Naively minimising this objective is notoriously unstable, for two
+reasons:
+\begin{enumerate}
+  \item \textbf{Correlated data.} Consecutive transitions along a
+        trajectory are strongly correlated, violating the i.i.d.\
+        assumption underlying stochastic gradient descent; the network
+        overfits to the most recent trajectory and forgets older
+        experience.
+  \item \textbf{A moving target.} The regression target
+        $r + \gamma \max_{a'} Q(s', a'; \theta)$ depends on the very
+        weights $\theta$ being updated, so every gradient step also moves
+        the target --- a feedback loop that can diverge.
+\end{enumerate}
+
+DQN's central contribution is a pair of mechanisms that break these two
+feedback loops.
+
+\subsection{Experience Replay}
+
+Every transition $(s_t, a_t, r_{t+1}, s_{t+1}, \text{done})$ is stored in
+a large FIFO \emph{replay buffer} $\mathcal{D}$. Instead of learning from
+the latest transition, the agent samples a random minibatch from
+$\mathcal{D}$ at every step. This
+\begin{itemize}
+  \item breaks temporal correlations (samples are drawn from many
+        different episodes and time steps),
+  \item reuses each transition many times, greatly improving data
+        efficiency --- important when environment interaction is expensive,
+        as in trading, and
+  \item smooths the data distribution over many past behaviours,
+        avoiding oscillations caused by the current policy dominating the
+        training data.
+\end{itemize}
+
+\subsection{Target Network}
+
+DQN maintains a second network $Q(s, a; \theta^-)$ --- the \emph{target
+network} --- whose weights are a delayed copy of the online network. The
+regression target is computed with the frozen $\theta^-$:
+\begin{equation}
+  y \;=\; r + \gamma \,(1 - \text{done})\, \max_{a'} Q(s', a';\, \theta^-),
+\end{equation}
+and the loss minimised by gradient descent on $\theta$ is
+\begin{equation}
+  \mathcal{L}(\theta) \;=\;
+  \mathbb{E}_{(s,a,r,s') \sim \mathcal{D}}
+  \Big[\, \big( y - Q(s, a; \theta) \big)^2 \,\Big].
+  \label{eq:loss}
+\end{equation}
+Because $\theta^-$ changes slowly, the target is (almost) stationary
+between updates, which stabilises training. Two update schemes are
+common: a \emph{hard} update ($\theta^- \leftarrow \theta$ every $C$
+steps, as in the original paper) or a \emph{soft / Polyak} update after
+every gradient step,
+\begin{equation}
+  \theta^- \;\leftarrow\; \tau\,\theta + (1 - \tau)\,\theta^-,
+  \qquad \tau \ll 1,
+  \label{eq:polyak}
+\end{equation}
+which our implementation uses (borrowed from DDPG, where it originated).
+In practice the squared loss in \eqref{eq:loss} is replaced by the
+\emph{Huber (smooth-$L_1$) loss}, which is quadratic for small errors and
+linear for large ones, limiting the influence of outlier TD errors.
+
+\subsection{The Complete Algorithm}
+
+\begin{algorithm}[H]
+\caption{Deep Q-Network (DQN) with soft target updates}
+\begin{algorithmic}[1]
+\State Initialise replay buffer $\mathcal{D}$, online network $Q_\theta$,
+       target network $Q_{\theta^-}$ with $\theta^- \leftarrow \theta$
+\For{each episode}
+  \State Observe initial state $s$
+  \For{each step of the episode}
+    \State With prob.\ $\varepsilon$ pick random $a$; else
+           $a \leftarrow \arg\max_a Q_\theta(s, a)$ \Comment{$\varepsilon$-greedy}
+    \State Execute $a$; observe $r$, $s'$, done flag $d$
+    \State Store $(s, a, r, s', d)$ in $\mathcal{D}$
+    \State Sample a random minibatch $\{(s_i, a_i, r_i, s'_i, d_i)\}$ from $\mathcal{D}$
+    \State $y_i \leftarrow r_i + \gamma\, (1 - d_i) \max_{a'} Q_{\theta^-}(s'_i, a')$
+    \State Take one gradient step on
+           $\sum_i \mathrm{Huber}\!\big(y_i - Q_\theta(s_i, a_i)\big)$
+    \State $\theta^- \leftarrow \tau\theta + (1-\tau)\theta^-$ \Comment{soft update}
+    \State $s \leftarrow s'$; decay $\varepsilon$
+  \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Advantages of DQN}
+
+\begin{itemize}
+  \item \textbf{Handles high-dimensional states.} The neural network
+        generalises across similar states, so DQN scales to raw pixels
+        (Atari) or long vectors of market features where tables cannot.
+  \item \textbf{Off-policy and sample-efficient.} Because it learns from
+        replayed experience, every interaction is reused many times ---
+        valuable when data collection is slow or costly (live trading,
+        robotics).
+  \item \textbf{Simple and robust.} One network, one loss, no actor:
+        fewer moving parts than actor--critic methods, and far less
+        sensitive to hyperparameters than DDPG, which is famously brittle.
+  \item \textbf{Stable by design.} Experience replay and the target
+        network directly attack the two instabilities of neural
+        Q-learning, and were the breakthrough that made deep RL work at
+        scale (human-level Atari play from pixels).
+\end{itemize}
+
+\subsection{Limitations of DQN}
+
+\begin{itemize}
+  \item \textbf{Discrete actions only.} The $\max_{a'} Q(s', a')$ in the
+        target and the $\arg\max_a$ in action selection require
+        enumerating all actions. Continuous action spaces (a steering
+        angle, a torque, a \emph{fraction of capital to invest}) must be
+        discretised, and the number of bins explodes combinatorially with
+        the action dimension. This is precisely the problem DDPG solves
+        with a learned actor.
+  \item \textbf{Overestimation bias.} The same network both selects and
+        evaluates the maximising action, so estimation noise is
+        systematically propagated upwards ($\mathbb{E}[\max] \ge
+        \max\mathbb{E}$). Double DQN mitigates this by decoupling
+        selection (online net) from evaluation (target net).
+  \item \textbf{No convergence guarantee.} With function approximation,
+        bootstrapping, and off-policy data combined (the ``deadly
+        triad''), divergence is possible; stability is empirical, not
+        proven.
+  \item \textbf{Hyperparameter and reward sensitivity.} Buffer size,
+        exploration schedule, target-update rate and reward scaling all
+        matter; poor choices can silently prevent learning.
+  \item \textbf{Deterministic greedy policy.} DQN cannot represent
+        stochastic optimal policies, which can matter in partially
+        observable or adversarial settings (arguably including markets).
+\end{itemize}
+
+\subsection{DQN vs.\ DDPG in One Paragraph}
+
+DDPG (Deep Deterministic Policy Gradient) is the actor--critic sibling of
+DQN for \emph{continuous} action spaces: a critic learns $Q(s,a)$ exactly
+as in DQN (replay buffer, target networks), while a separate actor
+network $\mu(s)$ is trained to output the action that maximises the
+critic, replacing the intractable $\max_a$ over a continuum. DDPG is
+strictly more general but adds a second network, deterministic-policy
+gradients, and action-space exploration noise --- making it harder to tune
+and less stable. When the action space is small and discrete (or can be
+sensibly discretised, as below), DQN is the simpler, more reliable choice.
+
+% =====================================================================
+\section{The Inverted Pendulum Problem}
+% =====================================================================
+
+\subsection{Problem Description}
+
+The inverted pendulum swing-up is a classic non-linear control benchmark.
+A pendulum (a rod with a mass at its tip) is attached to a frictionless
+pivot. It starts hanging at a random angle, and the goal is to swing it up
+and \emph{balance it upright} by applying a torque at the pivot. The
+difficulty is that the available torque ($|u| \le 2\,\mathrm{N\,m}$) is
+\emph{too weak to lift the pendulum directly} from the bottom: the agent
+must learn to \emph{swing back and forth to build up energy}, then catch
+and stabilise the pendulum at the top --- a genuinely non-trivial,
+non-greedy strategy.
+
+\subsection{The \texttt{Pendulum-v1} Environment}
+
+Gymnasium's \texttt{Pendulum-v1} formalises the task as an MDP:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Component & Definition & Range \\
+\midrule
+State $s$ & $[\cos\theta,\; \sin\theta,\; \dot\theta]$
+          & $[-1,1] \times [-1,1] \times [-8, 8]$ \\
+Action $u$ & torque applied at the pivot & $[-2, 2]$ (continuous) \\
+Reward $r$ & $-\big(\theta^2 + 0.1\,\dot\theta^{\,2} + 0.001\,u^2\big)$
+           & $[-16.27,\; 0]$ \\
+Episode & fixed length, truncated & 200 steps \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Here $\theta$ is the angle from the upright position, normalised to
+$[-\pi, \pi]$. Using $(\cos\theta, \sin\theta)$ instead of $\theta$ avoids
+the discontinuity at $\pm\pi$. The reward is a \emph{cost}: it is $0$ only
+when the pendulum is perfectly upright, still, and unactuated, and grows
+more negative with angular error, speed, and control effort. The best
+achievable return over 200 steps is therefore close to $0$ from an
+upright start, and roughly $-100$ to $-200$ when the pendulum must first
+be swung up; a random policy scores around $-1200$.
+
+\subsection{Using DQN Instead of DDPG: Action Discretisation}
+
+The torque is continuous, which is why this environment is the canonical
+DDPG benchmark. To apply DQN we \textbf{discretise the action space}:
+we replace the interval $[-2, 2]$ with $K = 15$ evenly spaced torques,
+\begin{equation}
+  \mathcal{A} \;=\; \Big\{\, -2 + \tfrac{4k}{K-1} \;:\; k = 0, 1, \dots, K-1 \,\Big\}
+  \;=\; \{-2.0,\, -1.71,\, \dots,\, 0,\, \dots,\, 1.71,\, 2.0\},
+\end{equation}
+and let the Q-network output $K$ values, one per torque. An odd $K$
+guarantees that the zero torque (needed to sit still at the top) is
+exactly representable. This works well here because the action space is
+one-dimensional: 15 bins cover it densely. The exponential blow-up of
+discretisation --- $15^d$ actions for a $d$-dimensional action space --- is
+exactly why DDPG exists; for $d = 1$ we can sidestep it.
+
+% =====================================================================
+\section{Implementation and Code Walk-Through}
+% =====================================================================
+
+The complete implementation is a single file, \texttt{dqn\_pendulum.py}
+(PyTorch + Gymnasium). This section explains each component.
+
+\subsection{The Q-Network}
+
+The state is only 3 numbers, so a small multilayer perceptron suffices:
+input 3 $\to$ 128 (ReLU) $\to$ 128 (ReLU) $\to$ 15 outputs (one Q-value
+per discrete torque).
+
+\begin{lstlisting}
+class QNetwork(nn.Module):
+    def __init__(self, state_dim, n_actions):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_dim, 128), nn.ReLU(),
+            nn.Linear(128, 128),       nn.ReLU(),
+            nn.Linear(128, n_actions),
+        )
+\end{lstlisting}
+
+A single forward pass yields all 15 Q-values at once, so both greedy
+action selection ($\arg\max$) and the Bellman target ($\max$) are a
+cheap \texttt{argmax}/\texttt{max} over the output vector.
+
+\subsection{The Replay Buffer}
+
+A \texttt{deque} with a capacity of $10^5$ transitions. \texttt{push}
+appends a tuple $(s, a, r, s', \text{done})$; \texttt{sample} draws a
+uniformly random minibatch and converts it to PyTorch tensors. Learning
+only starts after 1{,}000 warm-up steps of purely random actions, so the
+first minibatches are already diverse.
+
+\subsection{Action Selection and Exploration}
+
+\begin{lstlisting}
+def epsilon(self):
+    return EPS_END + (EPS_START - EPS_END) * \
+           math.exp(-self.steps_done / EPS_DECAY)
+\end{lstlisting}
+
+$\varepsilon$ decays exponentially from $1.0$ to $0.05$ with a time
+constant of 10{,}000 environment steps (50 episodes): early training is
+dominated by exploration, and by roughly episode 150 the agent acts
+greedily 95\% of the time. \texttt{select\_action} implements
+$\varepsilon$-greedy over the 15 discrete actions; the chosen index is
+mapped to a physical torque via the lookup table
+\texttt{np.linspace(-2, 2, 15)} before being passed to
+\texttt{env.step()}.
+
+\subsection{The Learning Step}
+
+The core of DQN is one gradient step per environment step:
+
+\begin{lstlisting}
+q_values = self.policy_net(states).gather(1, actions)
+with torch.no_grad():
+    next_q  = self.target_net(next_states).max(1, keepdim=True).values
+    targets = rewards + GAMMA * (1 - dones) * next_q
+loss = nn.functional.smooth_l1_loss(q_values, targets)
+\end{lstlisting}
+
+Line by line:
+\begin{itemize}
+  \item \texttt{gather(1, actions)} selects, from each row of the
+        $B \times 15$ Q-value matrix, the entry for the action that was
+        actually taken --- giving $Q(s_i, a_i; \theta)$.
+  \item The target uses the \emph{target network} and is wrapped in
+        \texttt{torch.no\_grad()}: gradients must not flow into the
+        target, otherwise we would be chasing a moving objective.
+  \item $(1 - \text{done})$ zeroes the bootstrap term at terminal states
+        (in \texttt{Pendulum-v1} episodes only truncate at 200 steps, but
+        the code is written for the general case).
+  \item \texttt{smooth\_l1\_loss} is the Huber loss of
+        Section~3.3; gradients are then clipped to norm 10 as a final
+        safety net before the Adam update.
+\end{itemize}
+
+After every gradient step the target network is moved a small fraction
+$\tau = 0.005$ towards the online network (the Polyak update of
+Eq.~\eqref{eq:polyak}).
+
+\subsection{Hyperparameters}
+
+\begin{center}
+\begin{tabular}{@{}llp{6.8cm}@{}}
+\toprule
+Hyperparameter & Value & Role \\
+\midrule
+Discrete actions $K$        & 15                & torque resolution \\
+Discount $\gamma$           & 0.99              & horizon $\approx$ 100 steps \\
+Learning rate               & $10^{-3}$ (Adam)  & gradient step size \\
+Batch size                  & 128               & minibatch per update \\
+Replay capacity             & $10^{5}$          & $\approx$ 500 episodes of memory \\
+Warm-up steps               & 1{,}000           & random exploration before learning \\
+$\varepsilon$ schedule      & $1.0 \to 0.05$, decay 10{,}000 & exploration annealing \\
+Target update $\tau$        & 0.005 (soft)      & target-network tracking speed \\
+Gradient clip               & 10 (L2 norm)      & guards against TD-error spikes \\
+Episodes                    & 300 ($=$ 60{,}000 steps) & training length \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Training Results}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\textwidth]{results/training_curve.png}
+  \caption{DQN training on \texttt{Pendulum-v1}. Light blue: return of
+  each episode; dark blue: 20-episode moving average. The agent starts at
+  the random-policy level ($\approx -1200$), improves rapidly once the
+  replay buffer fills and $\varepsilon$ decays, and settles around
+  $-150$ to $-250$ --- the pendulum is swung up and balanced from
+  (almost) any starting angle. Residual episode-to-episode variance comes
+  from the random initial state: starts near the top yield returns close
+  to $0$, hanging starts cost the unavoidable swing-up penalty.}
+  \label{fig:curve}
+\end{figure}
+
+The learned behaviour matches the physics: from a hanging start the agent
+applies alternating near-maximal torques to pump energy into the swing,
+then brakes as the pendulum approaches the top and holds it there with
+small corrective torques around zero. This can be watched live with
+\texttt{python dqn\_pendulum.py --eval --render}.
+
+% =====================================================================
+\section{Back to Trading, and Conclusion}
+% =====================================================================
+
+Every ingredient used here transfers directly to trading. The market
+snapshot (prices, indicators, position, cash) plays the role of
+$[\cos\theta, \sin\theta, \dot\theta]$; the discrete action set
+\{buy, hold, sell\} (or several position sizes --- again a discretised
+continuum) plays the role of the 15 torques; the mark-to-market change in
+portfolio value is the reward. Experience replay is even more valuable in
+finance, where historical data is abundant but live interaction is
+expensive.
+
+DQN's core ideas --- learning the optimal action-value function with a
+neural network, stabilised by experience replay and a target network ---
+made deep RL practical and remain the foundation of modern value-based
+methods. Its main structural limitation, the restriction to discrete
+actions, was circumvented here by discretising the pendulum's torque;
+when the action space is genuinely high-dimensional and continuous
+(e.g.\ portfolio weights over many assets), actor--critic methods such as
+DDPG take over --- while reusing DQN's replay buffer and target-network
+machinery unchanged.
+
+\begin{thebibliography}{9}
+\bibitem{watkins} C.~J.~C.~H. Watkins, \emph{Learning from Delayed
+Rewards}, PhD thesis, University of Cambridge, 1989.
+\bibitem{mnih} V.~Mnih et al., ``Human-level control through deep
+reinforcement learning,'' \emph{Nature}, vol.~518, pp.~529--533, 2015.
+\bibitem{lillicrap} T.~P. Lillicrap et al., ``Continuous control with
+deep reinforcement learning,'' \emph{ICLR}, 2016. (DDPG)
+\bibitem{sutton} R.~S. Sutton and A.~G. Barto, \emph{Reinforcement
+Learning: An Introduction}, 2nd ed., MIT Press, 2018.
+\bibitem{hasselt} H.~van Hasselt, A.~Guez, and D.~Silver, ``Deep
+reinforcement learning with Double Q-learning,'' \emph{AAAI}, 2016.
+\end{thebibliography}
+
+\end{document}

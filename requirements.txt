@@ -1,0 +1,6 @@
+gymnasium>=1.0
+torch>=2.0
+numpy>=1.24
+matplotlib>=3.7
+# optional, only needed for `--eval --render` (animation window):
+# pygame>=2.5
